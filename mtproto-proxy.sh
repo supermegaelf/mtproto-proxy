@@ -40,17 +40,6 @@ section() {
 # USER INPUT
 #============
 
-input_domain() {
-    echo -ne "${CYAN}Enter your domain (e.g. example.com): ${NC}"
-    read DOMAIN
-    while [[ -z "$DOMAIN" ]]; do
-        echo -e "${RED}${CROSS}${NC} Domain cannot be empty"
-        echo
-        echo -ne "${CYAN}Enter your domain: ${NC}"
-        read DOMAIN
-    done
-}
-
 detect_ip() {
     SERVER_IP=$(curl -4 -s --max-time 5 ifconfig.me)
     if [[ -z "$SERVER_IP" ]]; then
@@ -60,9 +49,8 @@ detect_ip() {
 }
 
 generate_credentials() {
-    PROXY_DOMAIN="proxy.${DOMAIN}"
     SECRET=$(head -c 16 /dev/urandom | xxd -ps)
-    TOKEN="ee${SECRET}$(echo -n "${PROXY_DOMAIN}" | xxd -ps)"
+    TOKEN="dd${SECRET}"
 }
 
 #==============
@@ -76,9 +64,6 @@ setup_system() {
     if ! apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl > /dev/null 2>&1; then
         error "Failed to install base dependencies"
     fi
-    echo -e "${GRAY}  ${ARROW}${NC} Adding Caddy repository"
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list > /dev/null
     echo -e "${GRAY}  ${ARROW}${NC} Updating package lists"
     if ! apt-get update -y > /dev/null 2>&1; then
         error "Failed to update package lists"
@@ -88,7 +73,7 @@ setup_system() {
         error "Failed to upgrade packages"
     fi
     echo -e "${GRAY}  ${ARROW}${NC} Installing build tools and services"
-    if ! apt-get install -y git build-essential libssl-dev zlib1g-dev haproxy caddy docker.io > /dev/null 2>&1; then
+    if ! apt-get install -y git build-essential libssl-dev zlib1g-dev haproxy > /dev/null 2>&1; then
         error "Failed to install packages"
     fi
     echo -e "${GREEN}${CHECK}${NC} Packages installed successfully!"
@@ -183,7 +168,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/MTProxy
-ExecStart=/opt/MTProxy/mtproto-proxy -u nobody -p 8888 -H 8844 -S ${SECRET} -D ${PROXY_DOMAIN} --aes-pwd proxy-secret proxy-multi.conf --multithread --epoll-timeout -1
+ExecStart=/opt/MTProxy/mtproto-proxy -u nobody -p 8888 -H 8844 -S ${SECRET} --aes-pwd proxy-secret proxy-multi.conf --multithread --epoll-timeout -1
 Restart=on-failure
 
 [Install]
@@ -206,29 +191,17 @@ configure_haproxy() {
     section "HAProxy Setup"
     echo -e "${CYAN}${INFO}${NC} Configuring HAProxy..."
     echo -e "${GRAY}  ${ARROW}${NC} Writing routing configuration"
-    cat >> /etc/haproxy/haproxy.cfg << EOF
+    cat >> /etc/haproxy/haproxy.cfg << 'EOF'
 
 frontend main_front
         mode tcp
         maxconn 27495
-        bind *:443 alpn h2,http/1.1
-        log global
-        option tcplog
-        option dontlog-normal
-        tcp-request inspect-delay 5s
-        tcp-request content accept if { req_ssl_hello_type 1 }
-
-        use_backend default_backend if { src 127.0.0.1 } { req.ssl_sni -i ${PROXY_DOMAIN} }
-        use_backend tg_backend if { req.ssl_sni -i ${PROXY_DOMAIN} }
-        default_backend default_backend
+        bind *:443
+        default_backend tg_backend
 
 backend tg_backend
         mode tcp
         server tg_server 127.0.0.1:8844 check
-
-backend default_backend
-        mode tcp
-        server def_server 127.0.0.1:4443 check
 EOF
     echo -e "${GRAY}  ${ARROW}${NC} Validating configuration"
     if ! haproxy -c -f /etc/haproxy/haproxy.cfg > /dev/null 2>&1; then
@@ -240,39 +213,6 @@ EOF
         error "Failed to restart HAProxy"
     fi
     echo -e "${GREEN}${CHECK}${NC} HAProxy configured and started!"
-}
-
-#====================
-# MASKING SITE SETUP
-#====================
-
-setup_masking_site() {
-    section "Masking Site Setup"
-    echo -e "${CYAN}${INFO}${NC} Setting up masking site..."
-    echo -e "${GRAY}  ${ARROW}${NC} Updating /etc/hosts"
-    echo "127.0.0.1 ${PROXY_DOMAIN}" >> /etc/hosts
-    echo -e "${GRAY}  ${ARROW}${NC} Starting OwnCloud container"
-    systemctl start docker > /dev/null 2>&1
-    if ! docker run -d -p 8000:80 --restart always -v /var/owncloud:/var/www/html owncloud:10 > /dev/null 2>&1; then
-        error "Failed to start OwnCloud container"
-    fi
-    echo -e "${GRAY}  ${ARROW}${NC} Writing Caddy configuration"
-    cat > /etc/caddy/Caddyfile << EOF
-{
-    https_port 4443
-}
-
-${DOMAIN} {
-    redir / tg://proxy?server=${SERVER_IP}&port=443&secret=${TOKEN} 302
-    reverse_proxy 127.0.0.1:8000
-}
-EOF
-    echo -e "${GRAY}  ${ARROW}${NC} Enabling and starting Caddy"
-    systemctl enable caddy > /dev/null 2>&1
-    if ! systemctl restart caddy > /dev/null 2>&1; then
-        error "Failed to start Caddy"
-    fi
-    echo -e "${GREEN}${CHECK}${NC} Masking site configured!"
 }
 
 #================
@@ -323,7 +263,6 @@ echo -e "${WHITE}MTPROTO SETUP${NC}"
 echo -e "${PURPLE}==============${NC}"
 
 section "Configuration Input"
-input_domain
 detect_ip
 generate_credentials
 
@@ -333,13 +272,11 @@ configure_sysctl
 download_telegram_configs
 setup_mtproxy_service
 configure_haproxy
-setup_masking_site
 setup_firewall
 setup_cron
 
 output_file="/root/mtproxy.txt"
 {
-    echo "Domain:  https://${DOMAIN}"
     echo "MTProto: tg://proxy?server=${SERVER_IP}&port=443&secret=${TOKEN}"
 } > "$output_file"
 
@@ -350,9 +287,6 @@ echo -e "${PURPLE}========================${NC}"
 echo
 echo -e "${CYAN}MTProto Link:${NC}"
 echo -e "${WHITE}tg://proxy?server=${SERVER_IP}&port=443&secret=${TOKEN}${NC}"
-echo
-echo -e "${CYAN}Short Link:${NC}"
-echo -e "${WHITE}https://${DOMAIN}${NC}"
 echo
 echo -e "${CYAN}Useful Commands:${NC}"
 echo -e "${WHITE}• View logs: journalctl -u mtprotoproxy -f${NC}"
